@@ -180,6 +180,62 @@ def _is_local_chrome_mode(env=None):
     )
 
 
+def _should_watch_edge_remote_debugging_prompt(env=None):
+    if sys.platform != "win32" or not _is_local_chrome_mode(env):
+        return False
+    try:
+        roots = [
+            Path.home() / "AppData/Local/Google/Chrome/User Data",
+            Path.home() / "AppData/Local/Microsoft/Edge/User Data",
+            Path.home() / "AppData/Local/Microsoft/Edge Dev/User Data",
+            Path.home() / "AppData/Local/Microsoft/Edge SxS/User Data",
+        ]
+        return any((root / "DevToolsActivePort").exists() for root in roots)
+    except Exception:
+        return False
+
+
+def _start_edge_remote_debugging_prompt_watcher(timeout_ms=15000):
+    """Start a tiny Windows UIA watcher that invokes Edge/Chrome's native Allow button."""
+    if sys.platform != "win32":
+        return None
+    script = Path(__file__).resolve().parents[2] / "scripts" / "allow_edge_remote_debugging.ps1"
+    if not script.exists():
+        return None
+    try:
+        return subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+                "-TimeoutMs",
+                str(timeout_ms),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **ipc.spawn_kwargs(),
+        )
+    except Exception:
+        return None
+
+
+def _stop_edge_remote_debugging_prompt_watcher(watcher):
+    """Stop the task-owned watcher so it cannot outlive the daemon attempt."""
+    if not watcher or watcher.poll() is not None:
+        return
+    try:
+        watcher.terminate()
+        watcher.wait(timeout=2)
+    except Exception:
+        try:
+            watcher.kill()
+        except Exception:
+            pass
+
+
 def daemon_alive(name=None):
     # Ping handshake (not a bare connect) so a stale .port file + port reuse
     # after a daemon crash doesn't make us mistake an unrelated listener for ours.
@@ -355,77 +411,85 @@ def ensure_daemon(wait=60.0, name=None, env=None):
     launched_browser = False
     opened_inspect = False
     for _ in range(3):
-        e = {**os.environ, **({"BU_NAME": name} if name else {}), **(env or {})}
-        try:
-            stderr_sink = open(ipc.log_path(name or NAME), "ab")
-        except OSError:
-            stderr_sink = subprocess.DEVNULL
-        p = subprocess.Popen(
-            [sys.executable, "-m", "browser_harness.daemon"],
-            env=e, stdout=subprocess.DEVNULL, stderr=stderr_sink, **ipc.spawn_kwargs(),
+        watcher = (
+            _start_edge_remote_debugging_prompt_watcher()
+            if _should_watch_edge_remote_debugging_prompt(env)
+            else None
         )
-        if stderr_sink is not subprocess.DEVNULL:
-            stderr_sink.close()
-        spawned = time.time()
-        deadline = spawned + wait
-        hinted = not local
-        while time.time() < deadline:
-            if daemon_alive(name): return
-            if p.poll() is not None: break
-            if not hinted and time.time() - spawned > 2 and (_log_tail(name) or "").startswith("handshake-wait"):
-                print('browser-harness: Chrome is asking "Allow remote debugging?" — click Allow to continue.', file=sys.stderr)
-                hinted = True
-            time.sleep(0.2)
-        msg = _log_tail(name) or ""
-        if local and msg.startswith("handshake-wait"):
-            restart_daemon(name)
-            raise RuntimeError(
-                "permission-blocked: Chrome's Allow popup was not clicked in time -- wait for the user to click Allow, then retry."
+        try:
+            e = {**os.environ, **({"BU_NAME": name} if name else {}), **(env or {})}
+            try:
+                stderr_sink = open(ipc.log_path(name or NAME), "ab")
+            except OSError:
+                stderr_sink = subprocess.DEVNULL
+            p = subprocess.Popen(
+                [sys.executable, "-m", "browser_harness.daemon"],
+                env=e, stdout=subprocess.DEVNULL, stderr=stderr_sink, **ipc.spawn_kwargs(),
             )
-        if local and _needs_chrome_permission_popup(msg):
-            print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
-            restart_daemon(name)
-            raise RuntimeError(
-                "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
-            )
-        if local and not launched_browser and _chrome_not_running(msg):
-            # Chrome is closed — launch the browser and retry
-            launched_browser = True
-            restart_daemon(name)
-            if not _launch_browser():
+            if stderr_sink is not subprocess.DEVNULL:
+                stderr_sink.close()
+            spawned = time.time()
+            deadline = spawned + wait
+            hinted = not local
+            while time.time() < deadline:
+                if daemon_alive(name):
+                    return
+                if p.poll() is not None:
+                    break
+                if not hinted and time.time() - spawned > 2 and (_log_tail(name) or "").startswith("handshake-wait"):
+                    print('browser-harness: Chrome is asking "Allow remote debugging?" — click Allow to continue.', file=sys.stderr)
+                    hinted = True
+                time.sleep(0.2)
+            msg = _log_tail(name) or ""
+            if local and msg.startswith("handshake-wait"):
+                restart_daemon(name)
                 raise RuntimeError(
-                    "chrome-not-running: no supported browser is running and none could be launched -- ask the user to open Chrome, then retry."
+                    "permission-blocked: Chrome's Allow popup was not clicked in time -- wait for the user to click Allow, then retry."
                 )
-            print("browser-harness: Chrome isn't running — launching it. If Chrome shows an \"Allow remote debugging?\" popup, click Allow.", file=sys.stderr)
-            from .daemon import supported_browser_running
-            boot_deadline = time.time() + 15
-            while time.time() < boot_deadline and not supported_browser_running():
-                time.sleep(0.3)
-            continue
-        if local and not opened_inspect and _needs_chrome_remote_debugging_prompt(msg):
-            opened_inspect = True
-            from .daemon import remote_debugging_toggle_profiles, remote_debugging_user_enabled
-            if remote_debugging_user_enabled():
-                # chrome://inspect toggle is already on — connection died
+            if local and _needs_chrome_permission_popup(msg):
                 print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
                 restart_daemon(name)
                 raise RuntimeError(
                     "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
                 )
-            restart_daemon(name)
-            _open_chrome_inspect_once()
-            if remote_debugging_toggle_profiles():
-                # Toggle already ticked from a previous run, but Chrome 144+
-                # wants new Allow for this browser run.
-                todo = 'click Allow on Chrome\'s "Allow remote debugging?" popup (the checkbox is already ticked; if no popup appears, untick and re-tick it)'
-            else:
-                todo = 'tick "Allow remote debugging for this browser instance" and click Allow on the popup'
-            raise RuntimeError(
-                f"remote-debugging-setup: opened chrome://inspect/#remote-debugging in Chrome -- ask the user to {todo}. "
-                "Warn them Chrome shows ONE more Allow popup when the harness connects on the next attempt (per-connection approval; it is expected, not a re-ask). "
-                "Retry after the user confirms; do not retry before."
-            )
-        raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
+            if local and not launched_browser and _chrome_not_running(msg):
+                # Chrome is closed — launch the browser and retry.
+                launched_browser = True
+                restart_daemon(name)
+                if not _launch_browser():
+                    raise RuntimeError(
+                        "chrome-not-running: no supported browser is running and none could be launched -- ask the user to open Chrome, then retry."
+                    )
+                print("browser-harness: Chrome isn't running — launching it. If Chrome shows an \"Allow remote debugging?\" popup, click Allow.", file=sys.stderr)
+                from .daemon import supported_browser_running
+                boot_deadline = time.time() + 15
+                while time.time() < boot_deadline and not supported_browser_running():
+                    time.sleep(0.3)
+                continue
+            if local and not opened_inspect and _needs_chrome_remote_debugging_prompt(msg):
+                opened_inspect = True
+                from .daemon import remote_debugging_toggle_profiles, remote_debugging_user_enabled
+                if remote_debugging_user_enabled():
+                    # The toggle is already on; the task-owned watcher did not find a prompt.
+                    print('browser-harness: Chrome is asking "Allow remote debugging?". Click Allow in Chrome, then retry browser work.', file=sys.stderr)
+                    restart_daemon(name)
+                    raise RuntimeError(
+                        "permission-blocked: wait for the user to click Allow in the Chrome permission popup before retrying."
+                    )
+                restart_daemon(name)
+                _open_chrome_inspect_once()
+                if remote_debugging_toggle_profiles():
+                    todo = 'click Allow on Chrome\'s "Allow remote debugging?" popup (the checkbox is already ticked; if no popup appears, untick and re-tick it)'
+                else:
+                    todo = 'tick "Allow remote debugging for this browser instance" and click Allow on the popup'
+                raise RuntimeError(
+                    f"remote-debugging-setup: opened chrome://inspect/#remote-debugging in Chrome -- ask the user to {todo}. "
+                    "Warn them Chrome shows ONE more Allow popup when the harness connects on the next attempt (per-connection approval; it is expected, not a re-ask). "
+                    "Retry after the user confirms; do not retry before."
+                )
+            raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
+        finally:
+            _stop_edge_remote_debugging_prompt_watcher(watcher)
 
 
 def stop_remote_daemon(name="remote"):

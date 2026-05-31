@@ -48,6 +48,59 @@ def test_stale_websocket_does_not_open_chrome_inspect():
     assert not admin._needs_chrome_remote_debugging_prompt(msg)
 
 
+def test_stop_edge_remote_debugging_prompt_watcher_reaps_process():
+    class Watcher:
+        terminated = False
+        waited = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout):
+            assert timeout == 2
+            self.waited = True
+
+    watcher = Watcher()
+    admin._stop_edge_remote_debugging_prompt_watcher(watcher)
+
+    assert watcher.terminated
+    assert watcher.waited
+
+
+def test_ensure_daemon_reaps_prompt_watcher_after_failed_attempt(monkeypatch, tmp_path):
+    class Watcher:
+        terminated = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+        def wait(self, timeout):
+            assert timeout == 2
+
+    class DaemonProcess:
+        def poll(self):
+            return 1
+
+    watcher = Watcher()
+    monkeypatch.setattr(admin, "daemon_alive", lambda _name=None: False)
+    monkeypatch.setattr(admin, "_should_watch_edge_remote_debugging_prompt", lambda _env=None: True)
+    monkeypatch.setattr(admin, "_start_edge_remote_debugging_prompt_watcher", lambda: watcher)
+    monkeypatch.setattr(admin, "_log_tail", lambda _name=None: "daemon failed")
+    monkeypatch.setattr(admin.ipc, "log_path", lambda _name: tmp_path / "daemon.log")
+    monkeypatch.setattr(admin.subprocess, "Popen", lambda *args, **kwargs: DaemonProcess())
+
+    with pytest.raises(RuntimeError, match="daemon failed"):
+        admin.ensure_daemon(wait=0.01, env={"BU_CDP_WS": "ws://example.test"})
+
+    assert watcher.terminated
+
+
 def test_daemon_endpoint_names_discovers_valid_socket_names(tmp_path, monkeypatch):
     monkeypatch.setattr(admin.ipc, "IS_WINDOWS", False)
     monkeypatch.setattr(admin.ipc, "BH_RUNTIME_DIR", None)  # shared-tmpdir mode
