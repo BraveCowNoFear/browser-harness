@@ -161,6 +161,48 @@ def _is_local_chrome_mode(env=None):
     return not (env or {}).get("BU_CDP_WS") and not os.environ.get("BU_CDP_WS")
 
 
+def _should_watch_edge_remote_debugging_prompt(env=None):
+    if sys.platform != "win32" or not _is_local_chrome_mode(env):
+        return False
+    try:
+        roots = [
+            Path.home() / "AppData/Local/Google/Chrome/User Data",
+            Path.home() / "AppData/Local/Microsoft/Edge/User Data",
+            Path.home() / "AppData/Local/Microsoft/Edge Dev/User Data",
+            Path.home() / "AppData/Local/Microsoft/Edge SxS/User Data",
+        ]
+        return any((root / "DevToolsActivePort").exists() for root in roots)
+    except Exception:
+        return False
+
+
+def _start_edge_remote_debugging_prompt_watcher(timeout_ms=15000):
+    """Start a tiny Windows UIA watcher that invokes Edge/Chrome's native Allow button."""
+    if sys.platform != "win32":
+        return None
+    script = Path(__file__).resolve().parents[2] / "scripts" / "allow_edge_remote_debugging.ps1"
+    if not script.exists():
+        return None
+    try:
+        return subprocess.Popen(
+            [
+                "powershell",
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-File",
+                str(script),
+                "-TimeoutMs",
+                str(timeout_ms),
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            **ipc.spawn_kwargs(),
+        )
+    except Exception:
+        return None
+
+
 def daemon_alive(name=None):
     # Ping handshake (not a bare connect) so a stale .port file + port reuse
     # after a daemon crash doesn't make us mistake an unrelated listener for ours.
@@ -297,6 +339,7 @@ def run_doctor_fix_snap():
 
 def ensure_daemon(wait=60.0, name=None, env=None):
     """Idempotent. Self-heals stale daemon, cold Chrome, and missing Allow on chrome://inspect."""
+    watcher = _start_edge_remote_debugging_prompt_watcher() if _should_watch_edge_remote_debugging_prompt(env) else None
     if daemon_alive(name):
         # Stale daemons accept connects AND reply to meta:* (pure Python) even when the
         # CDP WS to Chrome is dead — probe with a real CDP call and require "result".
@@ -324,8 +367,11 @@ def ensure_daemon(wait=60.0, name=None, env=None):
             time.sleep(0.2)
         msg = _log_tail(name) or ""
         if local and attempt == 0 and _needs_chrome_remote_debugging_prompt(msg):
+            if watcher and watcher.poll() is None:
+                watcher.terminate()
+            watcher = _start_edge_remote_debugging_prompt_watcher()
             _open_chrome_inspect()
-            print('browser-harness: at chrome://inspect/#remote-debugging, tick "Allow remote debugging for this browser instance" and click Allow on the popup that appears', file=sys.stderr)
+            print('browser-harness: click Allow on the remote-debugging popup (and tick the checkbox if shown)', file=sys.stderr)
             restart_daemon(name)
             continue
         raise RuntimeError(msg or f"daemon {name or NAME} didn't come up -- check {ipc.log_path(name or NAME)}")
