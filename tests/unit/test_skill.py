@@ -1,4 +1,7 @@
 from importlib import resources
+import sys
+
+import pytest
 
 
 def _frontmatter(text: str) -> str:
@@ -8,6 +11,10 @@ def _frontmatter(text: str) -> str:
     return text[4:end]
 
 
+@pytest.mark.skipif(
+    sys.platform == "win32" and resources.files("browser_harness").joinpath("SKILL.md").read_text().strip() == "../../SKILL.md",
+    reason="Git materializes the packaged SKILL symlink as a pointer without Windows symlink privilege",
+)
 def test_packaged_skill_frontmatter_is_valid_simple_yaml():
     text = resources.files("browser_harness").joinpath("SKILL.md").read_text()
     metadata = {}
