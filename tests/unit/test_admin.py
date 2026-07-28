@@ -458,6 +458,19 @@ def test_start_remote_daemon_does_not_stop_created_browser_on_success(monkeypatc
 
 # --- restart_daemon: PID-reuse safety ---
 
+
+def test_restart_daemon_tolerates_transiently_locked_pid_file(monkeypatch, tmp_path):
+    pid_path = tmp_path / "default.pid"
+    pid_path.write_text("1234")
+    monkeypatch.setattr(admin.ipc, "identify", lambda name, timeout=5.0: None)
+    monkeypatch.setattr(admin.ipc, "ping", lambda name, timeout=1.0: False)
+    monkeypatch.setattr(admin.ipc, "pid_path", lambda name: pid_path)
+    monkeypatch.setattr(admin.ipc, "cleanup_endpoint", lambda name: None)
+    monkeypatch.setattr(admin.os, "unlink", lambda _path: (_ for _ in ()).throw(PermissionError("locked")))
+
+    admin.restart_daemon("default")
+
+
 def test_restart_daemon_does_not_signal_when_daemon_unreachable(monkeypatch, tmp_path):
     """If ipc.identify() returns None (daemon gone), restart_daemon must NOT
     fall back to reading the pid file and SIGTERMing whatever owns that PID —

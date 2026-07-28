@@ -580,7 +580,9 @@ def restart_daemon(name=None):
     ipc.cleanup_endpoint(name)
     try:
         os.unlink(pid_path)
-    except FileNotFoundError:
+    except (FileNotFoundError, PermissionError, OSError):
+        # Windows can keep the just-exited daemon's pid file transiently locked.
+        # The endpoint is already gone and future starts overwrite the stale file.
         pass
 
 
